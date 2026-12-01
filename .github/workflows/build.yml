@@ -2,7 +2,8 @@ name: Build APK
 
 on:
   push:
-    branches: ["**"]
+    branches:
+      - "**"
   workflow_dispatch:
 
 permissions:
@@ -12,16 +13,18 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+
     steps:
       - name: Check out the code
         uses: actions/checkout@v4
 
-      - name: Check the project is uploaded correctly
+      - name: Check project files
         shell: bash
         run: |
+          set -euo pipefail
           for f in settings.gradle.kts build.gradle.kts app/build.gradle.kts app/src/main/AndroidManifest.xml; do
-            if [ ! -f "$f" ]; then
-              echo "::error::Missing $f - upload the CONTENTS of the FloatImage folder to the repo root, not the folder itself."
+            if [[ ! -f "$f" ]]; then
+              echo "::error::Missing $f. Upload the CONTENTS of the FloatImage folder to the repository root."
               exit 1
             fi
           done
@@ -33,8 +36,36 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK and accept licenses
-        uses: android-actions/setup-android@v3
+      # Do not use android-actions/setup-android here. Its current v3 setup
+      # invokes `sdkmanager tools`, a package removed from modern Android SDKs.
+      - name: Install required Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          : "${ANDROID_HOME:=${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$SDKMANAGER" ]]; then
+            SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager -perm -u+x 2>/dev/null | sort -V | tail -n 1)"
+          fi
+
+          if [[ -z "${SDKMANAGER:-}" || ! -x "$SDKMANAGER" ]]; then
+            echo "::error::Android sdkmanager was not found under $ANDROID_HOME/cmdline-tools."
+            exit 1
+          fi
+
+          # Accept licenses non-interactively, then install only packages
+          # required by this project (compileSdk 34).
+          set +o pipefail
+          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null
+          set -o pipefail
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install \
+            "platform-tools" \
+            "platforms;android-34" \
+            "build-tools;34.0.0"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -45,41 +76,21 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          gradle assembleDebug --no-daemon --stacktrace 2>&1 | tee build.log
+          gradle :app:assembleDebug --no-daemon --stacktrace 2>&1 | tee build.log
 
-      - name: Show the errors at the top of the run page
+      - name: Show build errors in the run summary
         if: failure()
         shell: bash
         run: |
           {
-            echo "## Build failed. First errors:"
-            echo '```'
-            grep -E "^e: |error:|What went wrong|Execution failed|AAPT|Unresolved|Could not" -A4 build.log | head -90 || true
+            echo "## Build failed: first reported errors"
+            echo '```text'
+            if [[ -f build.log ]]; then
+              grep -E "^e: |error:|What went wrong|Execution failed|AAPT|Unresolved|Could not" -A4 build.log | head -100 || true
+            else
+              echo "The failure occurred before the Gradle build log was created."
+            fi
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Save the full build log
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-log
-          path: build.log
-          if-no-files-found: ignore
-
-      - name: Name the APK
-        shell: bash
-        run: cp app/build/outputs/apk/debug/app-debug.apk FloatImage.apk
-
-      - name: Upload the APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: FloatImage-apk
-          path: FloatImage.apk
-
-      - name: Publish a release you can download on your phone
-        continue-on-error: true
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: build-${{ github.run_number }}
-          name: Float Image build ${{ github.run_number }}
-          files: FloatImage.apk
+      - name: Upload full build log
